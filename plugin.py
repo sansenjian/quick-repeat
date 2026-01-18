@@ -22,19 +22,51 @@ from src.plugin_system import (
     register_plugin,
     BaseEventHandler,
     EventType,
+    MaiMessages,
 )
 
 # ---------- 日志记录器 ----------
 logger = get_logger("quick_repeat")
 
 # ---------- 常量定义 ----------
-QUEUE_SIZE: int = 3  # 消息队列大小（连续 3 条相同消息触发复读）
+DEFAULT_QUEUE_SIZE: int = 3  # 默认消息队列大小（连续 3 条相同消息触发复读）
 
 
 # ---------- 工具函数 ----------
 def _get_content_hash(content: str) -> str:
     """计算消息内容的 MD5 哈希值，用于冷却管理"""
     return hashlib.md5(content.encode('utf-8')).hexdigest()
+
+
+def _safe_str(x) -> str:
+    """安全转换为字符串"""
+    return str(x) if x is not None else ""
+
+
+def _dig(obj, path: str, default=None):
+    """支持属性或字典路径访问"""
+    cur = obj
+    for seg in path.split("."):
+        if cur is None:
+            return default
+        if hasattr(cur, seg):
+            cur = getattr(cur, seg)
+        elif isinstance(cur, Dict) and seg in cur:
+            cur = cur[seg]
+        else:
+            return default
+    return cur
+
+
+def _first_text(*vals) -> str:
+    """返回第一个非空字符串"""
+    for v in vals:
+        if v is None:
+            continue
+        s = str(v).strip()
+        if s:
+            return s
+    return ""
 
 
 def _is_valid_message(content: str, sender_id: str, bot_id: str) -> bool:
@@ -80,34 +112,52 @@ class RepeatEventHandler(BaseEventHandler):
         # 最后的机器人消息（用于防模仿）
         self.last_bot_message: Optional[str] = None
         
+        # 从配置读取队列大小
+        self.queue_size: int = DEFAULT_QUEUE_SIZE
+        
         logger.info("[quick-repeat] 事件处理器已初始化")
     
     # ========== 消息提取方法 ==========
     
-    def _extract_content(self, message) -> Optional[str]:
-        """从消息对象中提取消息内容（支持 content 或 text 字段）"""
+    def _extract_content(self, message: MaiMessages) -> Optional[str]:
+        """从消息对象中提取消息内容"""
         try:
-            if hasattr(message, 'content') and message.content is not None:
-                return str(message.content)
+            # 使用 _first_text 尝试多个可能的字段
+            text = _first_text(
+                _dig(message, "processed_plain_text"),
+                _dig(message, "message_content"),
+                _dig(message, "content"),
+                _dig(message, "message_base_info.content"),
+                _dig(message, "raw_message"),
+                _dig(message, "text"),
+            )
             
-            if hasattr(message, 'text') and message.text is not None:
-                return str(message.text)
+            if text:
+                return text
             
+            logger.debug(f"[quick-repeat] 无法提取消息内容，消息对象类型: {type(message)}")
             return None
             
         except Exception as e:
             logger.warning(f"[quick-repeat] 消息内容提取异常: {e}")
             return None
     
-    def _extract_sender_id(self, message) -> Optional[str]:
-        """从消息对象中提取发送者 ID（支持 sender_id 或 user_id 字段）"""
+    def _extract_sender_id(self, message: MaiMessages) -> Optional[str]:
+        """从消息对象中提取发送者 ID"""
         try:
-            if hasattr(message, 'sender_id') and message.sender_id is not None:
-                return str(message.sender_id)
+            # 使用 _first_text 尝试多个可能的字段
+            user_id = _first_text(
+                _dig(message, "message_base_info.user_id"),
+                _dig(message, "user_id"),
+                _dig(message, "ctx.user_id"),
+                _dig(message, "context.user_id"),
+                _dig(message, "sender_id"),
+            )
             
-            if hasattr(message, 'user_id') and message.user_id is not None:
-                return str(message.user_id)
+            if user_id:
+                return user_id
             
+            logger.debug(f"[quick-repeat] 无法提取发送者ID，消息对象类型: {type(message)}")
             return None
             
         except Exception as e:
@@ -117,15 +167,18 @@ class RepeatEventHandler(BaseEventHandler):
     # ========== 消息队列管理 ==========
     
     def _update_queue(self, content: str, sender_id: str) -> None:
-        """更新消息队列（滑动窗口，保持最近 3 条消息）"""
+        """更新消息队列（滑动窗口，保持最近 N 条消息）"""
+        # 动态获取队列大小
+        self.queue_size = self.get_config("repeat_config.repeat_count", DEFAULT_QUEUE_SIZE)
+        
         self.message_queue.append((content, sender_id))
         
-        if len(self.message_queue) > QUEUE_SIZE:
+        if len(self.message_queue) > self.queue_size:
             self.message_queue.pop(0)
     
     def _detect_repeat(self) -> bool:
-        """检测是否出现重复消息模式（连续 3 条相同消息）"""
-        if len(self.message_queue) != QUEUE_SIZE:
+        """检测是否出现重复消息模式（连续 N 条相同消息）"""
+        if len(self.message_queue) != self.queue_size:
             return False
         
         contents = [content for content, _ in self.message_queue]
@@ -133,6 +186,13 @@ class RepeatEventHandler(BaseEventHandler):
     
     def _check_spam(self) -> bool:
         """检查是否为单用户刷屏（需要至少 2 个不同用户）"""
+        # 检查是否启用单用户检测
+        check_single_user = self.get_config("repeat_config.check_single_user", True)
+        
+        if not check_single_user:
+            # 如果禁用单用户检测，则不进行刷屏检查
+            return False
+        
         if len(self.message_queue) < 2:
             return True
         
@@ -182,7 +242,7 @@ class RepeatEventHandler(BaseEventHandler):
         )
         return random.choice(replies)
     
-    async def execute(self, message) -> Tuple[bool, bool, Optional[str], None, None]:
+    async def execute(self, message: MaiMessages | None) -> Tuple[bool, bool, Optional[str], None, None]:
         """
         处理消息事件（主入口）
         
@@ -194,10 +254,18 @@ class RepeatEventHandler(BaseEventHandler):
         5. 发送复读消息
         """
         try:
+            # 检查消息是否为 None
+            if message is None:
+                logger.debug("[quick-repeat] 消息为 None，跳过处理")
+                return True, False, None, None, None
+            
+            # 调试：记录消息对象信息
+            logger.debug(f"[quick-repeat] 收到消息，类型: {type(message)}")
+            
             # 提取消息内容
             content = self._extract_content(message)
             if content is None:
-                logger.warning("[quick-repeat] 消息内容提取失败")
+                logger.warning(f"[quick-repeat] 消息内容提取失败，消息类型: {type(message).__name__}")
                 return True, False, None, None, None
             
             # 提取发送者 ID
@@ -206,16 +274,14 @@ class RepeatEventHandler(BaseEventHandler):
                 logger.warning("[quick-repeat] 发送者ID提取失败")
                 return True, False, None, None, None
             
-            # 获取机器人 ID
-            bot_id = None
-            if hasattr(message, 'is_self') and message.is_self:
-                bot_id = sender_id
-            elif hasattr(message, 'bot_id'):
-                bot_id = str(message.bot_id)
-            elif hasattr(message, 'self_id'):
-                bot_id = str(message.self_id)
-            else:
-                bot_id = "__bot__"
+            # 检查是否是机器人自己的消息
+            is_bot_message = getattr(message, "is_self", False)
+            if is_bot_message:
+                logger.debug("[quick-repeat] 是机器人自己的消息，跳过")
+                return True, False, None, None, None
+            
+            # 获取机器人 ID（用于验证）
+            bot_id = "__bot__"  # 默认值
             
             # 验证消息有效性
             if not _is_valid_message(content, sender_id, bot_id):
@@ -226,7 +292,15 @@ class RepeatEventHandler(BaseEventHandler):
                 reply_text = self._get_mimic_reply()
                 logger.info(f"[quick-repeat] 检测到模仿行为，回应: {reply_text}")
                 self.last_bot_message = reply_text
-                return True, True, reply_text, None, None
+                
+                # 发送防模仿回应
+                stream_id = getattr(message, 'chat_id', None) or getattr(message, 'stream_id', None)
+                if stream_id:
+                    await self.send_text(stream_id=stream_id, text=reply_text, storage_message=True)
+                    return True, True, None, None, None
+                else:
+                    logger.error("[quick-repeat] 无法获取 stream_id，防模仿消息发送失败")
+                    return True, False, None, None, None
             
             # 更新消息队列
             self._update_queue(content, sender_id)
@@ -256,7 +330,14 @@ class RepeatEventHandler(BaseEventHandler):
             content_preview = content[:20] + "..." if len(content) > 20 else content
             logger.info(f"[quick-repeat] 复读: {content_preview}")
             
-            return True, True, content, None, None
+            # 发送复读消息
+            stream_id = getattr(message, 'chat_id', None) or getattr(message, 'stream_id', None)
+            if stream_id:
+                await self.send_text(stream_id=stream_id, text=content, storage_message=True)
+                return True, True, None, None, None
+            else:
+                logger.error("[quick-repeat] 无法获取 stream_id，消息发送失败")
+                return True, False, None, None, None
             
         except Exception as e:
             logger.error(f"[quick-repeat] 消息处理异常: {e}")
@@ -289,27 +370,42 @@ class QuickRepeatPlugin(BasePlugin):
             ),
             "config_version": ConfigField(
                 type=str,
-                default="1.0.0",
+                default="1.1.0",
                 description="配置版本"
             ),
         },
         "repeat_config": {
+            "repeat_count": ConfigField(
+                type=int,
+                default=3,
+                description="触发复读所需的重复消息数量",
+                hint="建议设置为 2-5 之间，数值越大触发越困难"
+            ),
+            "check_single_user": ConfigField(
+                type=bool,
+                default=True,
+                description="是否检测单用户刷屏",
+                hint="启用后，需要至少 2 个不同用户发送相同消息才会触发复读"
+            ),
             "cooldown_seconds": ConfigField(
                 type=int,
                 default=300,
-                description="复读冷却时间（秒），防止短时间内重复复读相同内容"
+                description="复读冷却时间（秒），防止短时间内重复复读相同内容",
+                hint="0 表示无冷却时间"
             ),
         },
         "anti_mimic": {
             "enabled": ConfigField(
                 type=bool,
                 default=False,
-                description="是否启用防模仿功能"
+                description="是否启用防模仿功能(未进行测试)"
             ),
             "replies": ConfigField(
                 type=list,
                 default=["学我说话？", "别学我~", "你在模仿我吗？"],
-                description="防模仿回应消息列表"
+                description="防模仿回应消息列表",
+                item_type="string",
+                hint="当用户模仿机器人时，随机选择一条回应"
             ),
         },
     }
