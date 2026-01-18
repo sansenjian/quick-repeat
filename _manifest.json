@@ -1,0 +1,50 @@
+{
+  "manifest_version": 1,
+  "name": "quick_repeat",
+  "display_name": "智能复读插件",
+  "version": "1.0.0",
+  "description": "MaiBot 智能复读插件，自动检测连续重复消息并复读，支持冷却机制、防刷屏保护和防模仿功能。",
+  "author": {
+    "name": "sansenjian",
+    "url": "https://github.com/sansenjian/quick-repeat"
+  },
+  "license": "MIT",
+  "host_application": {
+    "min_version": "0.10.1"
+  },
+  "entry": "plugin.py",
+  "homepage_url": "https://github.com/sansenjian/quick-repeat",
+  "repository_url": "https://github.com/sansenjian/quick-repeat",
+  "keywords": [
+    "repeat",
+    "复读",
+    "复读机",
+    "QQ",
+    "群聊",
+    "插件"
+  ],
+  "categories": [
+    "Fun",
+    "Chat"
+  ],
+  "default_locale": "zh-CN",
+  "plugin_info": {
+    "is_built_in": false,
+    "plugin_type": "chat",
+    "components": [
+      {
+        "type": "handler",
+        "name": "RepeatEventHandler",
+        "description": "复读事件处理器，检测并复读重复消息"
+      }
+    ],
+    "features": [
+      "智能复读检测",
+      "冷却机制",
+      "防刷屏保护",
+      "防模仿功能",
+      "开箱即用"
+    ]
+  },
+  "id": "sansenjian.quick_repeat"
+}
